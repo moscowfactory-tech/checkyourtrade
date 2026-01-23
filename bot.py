@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import logging
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.ext import Application, CommandHandler, ContextTypes
@@ -11,14 +12,23 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Токен и URL
-TOKEN = "8235902798:AAEUBXf6Y2OWIKSOTciSC-qdOktApNA3d1A"
+TOKEN = os.environ.get("BOT_TOKEN")
 # Используем GitHub Pages (уже опубликовано)
-WEB_APP_URL = "https://moscowfactory-tech.github.io/checkyourtrade/"
+WEB_APP_URL = os.environ.get("WEB_APP_URL", "https://moscowfactory-tech.github.io/checkyourtrade/")
+WEB_APP_VERSION = os.environ.get("WEB_APP_VERSION", "vtrade")
 # WEB_APP_URL = "http://localhost:8000"  # Для локального тестирования
+
+def build_web_app_url() -> str:
+    url = WEB_APP_URL
+    if not url:
+        return ""
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}v={WEB_APP_VERSION}"
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Обработчик команды /start"""
-    keyboard = [[InlineKeyboardButton("Открыть сайт", web_app=WebAppInfo(url=WEB_APP_URL))]]
+    web_app_url = build_web_app_url()
+    keyboard = [[InlineKeyboardButton("Открыть V Trade", web_app=WebAppInfo(url=web_app_url))]]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
@@ -33,6 +43,9 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 def main() -> None:
     """Запуск бота"""
     print("Запуск бота...")
+
+    if not TOKEN:
+        raise RuntimeError("BOT_TOKEN is not set")
     
     # Создаем приложение
     app = Application.builder().token(TOKEN).build()

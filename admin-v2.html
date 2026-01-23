@@ -614,11 +614,11 @@
                     }) : '—';
 
                     const strategiesHTML = user.strategies_count > 0 
-                        ? `<span class="clickable-count" onclick="showUserDetails('${user.id}', 'strategies')">${user.strategies_count}</span>`
+                        ? `<span class="clickable-count" onclick="showUserDetails('${user.id}', 'strategies', '${user.telegram_id || ''}')">${user.strategies_count}</span>`
                         : '0';
                     
                     const analysesHTML = user.analyses_count > 0
-                        ? `<span class="clickable-count" onclick="showUserDetails('${user.id}', 'analyses')">${user.analyses_count}</span>`
+                        ? `<span class="clickable-count" onclick="showUserDetails('${user.id}', 'analyses', '${user.telegram_id || ''}')">${user.analyses_count}</span>`
                         : '0';
 
                     tableHTML += `
@@ -653,7 +653,7 @@
         }
 
         // Показать детали пользователя (стратегии или анализы)
-        async function showUserDetails(userId, type) {
+        async function showUserDetails(userId, type, telegramId = '') {
             const container = document.getElementById('usersTableContainer');
             container.innerHTML = '<div class="loading"></div>';
 
@@ -675,7 +675,42 @@
                     throw new Error(data.error);
                 }
 
-                const items = data.data || [];
+                let items = data.data || [];
+                // Фолбэк: если анализов нет через admin/user_details, пробуем другие эндпоинты
+                if (type === 'analyses' && (!items || items.length === 0)) {
+                    try {
+                        let altItems = [];
+                        // 1) Новый эндпоинт: /analysis_results по telegram_user_id
+                        if (telegramId) {
+                            const altResp = await fetch(`${API_URL}/analysis_results?telegram_user_id=${encodeURIComponent(telegramId)}`);
+                            const altData = await altResp.json();
+                            if (!altData.error) {
+                                altItems = altData.data || altData.rows || [];
+                            }
+                        }
+                        // 2) Старый эндпоинт: /analyses по user_id
+                        if (!altItems || altItems.length === 0) {
+                            const alt2Resp = await fetch(`${API_URL}/analyses?user_id=${userId}`);
+                            const alt2Data = await alt2Resp.json();
+                            if (!alt2Data.error) {
+                                altItems = alt2Data.data || alt2Data.rows || [];
+                            }
+                        }
+                        // 3) Совместимость с альтернативным API: /analyses по telegram_user_id
+                        if ((!altItems || altItems.length === 0) && telegramId) {
+                            const alt3Resp = await fetch(`${API_URL}/analyses?telegram_user_id=${encodeURIComponent(telegramId)}`);
+                            const alt3Data = await alt3Resp.json();
+                            if (!alt3Data.error) {
+                                altItems = alt3Data.data || alt3Data.rows || [];
+                            }
+                        }
+                        if (altItems && altItems.length > 0) {
+                            items = altItems;
+                        }
+                    } catch (e) {
+                        console.warn('Fallback analyses load failed:', e);
+                    }
+                }
                 document.getElementById('modalTitle').textContent = title;
 
                 if (items.length === 0) {
@@ -715,9 +750,16 @@
                                     html += '<div style="margin-top: 1rem;"><strong style="color: #4fd1c7;">Основания:</strong><ul style="margin: 0.5rem 0; padding-left: 1.5rem;">';
                                     fields.forEach(field => {
                                         html += `<li style="color: #ffffff; margin-bottom: 0.5rem;">${field.name || field.title || 'Без названия'}`;
-                                        if (field.subpoints && field.subpoints.length > 0) {
+                                        // Подпункты: поддерживаем и новую структуру inputs, и старую subpoints
+                                        let subs = [];
+                                        if (Array.isArray(field.inputs) && field.inputs.length > 0) {
+                                            subs = field.inputs.map(inp => typeof inp === 'string' ? inp : (inp.label || inp.name || ''));
+                                        } else if (Array.isArray(field.subpoints) && field.subpoints.length > 0) {
+                                            subs = field.subpoints;
+                                        }
+                                        if (subs.length > 0) {
                                             html += '<ul style="margin-top: 0.25rem; padding-left: 1.5rem;">';
-                                            field.subpoints.forEach(sub => {
+                                            subs.forEach(sub => {
                                                 html += `<li style="color: #a0aec0; font-size: 0.9rem;">${sub}</li>`;
                                             });
                                             html += '</ul>';
@@ -734,8 +776,8 @@
                         html += '</div>';
                     } else {
                         // Анализ
-                        const strategyName = item.strategy_name || 'Неизвестная стратегия';
-                        const recommendation = item.recommendation || 'Нет рекомендации';
+                        const strategyName = item.strategy_name || (item.strategy && (item.strategy.name || item.strategy)) || (item.results && (item.results.strategy_name || item.results.strategy)) || 'Неизвестная стратегия';
+                        const recommendation = item.recommendation || (item.results && item.results.recommendation) || 'Нет рекомендации';
                         
                         // Определяем цвет рекомендации
                         let recColor = '#a0aec0';
@@ -744,6 +786,24 @@
                         } else if (recommendation.includes('НЕ ОТКРЫВАТЬ')) {
                             recColor = '#f56565';
                         }
+                        
+                        // Нормализация массивов факторов (могут приходить как JSON-строка или лежать внутри results)
+                        const toArray = (val) => {
+                            if (Array.isArray(val)) return val;
+                            if (typeof val === 'string') {
+                                const trimmed = val.trim();
+                                if (!trimmed) return [];
+                                try {
+                                    const parsed = JSON.parse(trimmed);
+                                    if (Array.isArray(parsed)) return parsed;
+                                } catch (_) {}
+                                return trimmed.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+                            }
+                            return [];
+                        };
+                        const positive = toArray(item.positive_factors ?? (item.results && (item.results.positive_factors ?? item.results.positive)) ?? []);
+                        const negative = toArray(item.negative_factors ?? (item.results && (item.results.negative_factors ?? item.results.negative)) ?? []);
+                        const neutral = toArray(item.neutral_factors ?? (item.results && (item.results.neutral_factors ?? item.results.neutral)) ?? []);
                         
                         html += `
                             <div style="background: #0f1419; padding: 1.5rem; border-radius: 8px; margin-bottom: 1rem; border: 1px solid #2d3748;">
@@ -757,28 +817,46 @@
                         `;
                         
                         // Положительные факторы
-                        if (item.positive_factors && item.positive_factors.length > 0) {
+                        if (positive.length > 0) {
                             html += '<div style="margin-bottom: 1rem;"><strong style="color: #48bb78;">✅ Положительные факторы:</strong><ul style="margin: 0.5rem 0; padding-left: 1.5rem;">';
-                            item.positive_factors.forEach(factor => {
-                                html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                            positive.forEach(factor => {
+                                if (factor && typeof factor === 'object') {
+                                    const title = factor.name || factor.title || factor.label || '[фактор]';
+                                    const answers = Array.isArray(factor.answers) ? factor.answers.filter(Boolean).join(', ') : '';
+                                    html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${title}${answers ? ': ' + answers : ''}</li>`;
+                                } else {
+                                    html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                                }
                             });
                             html += '</ul></div>';
                         }
                         
                         // Отрицательные факторы
-                        if (item.negative_factors && item.negative_factors.length > 0) {
+                        if (negative.length > 0) {
                             html += '<div style="margin-bottom: 1rem;"><strong style="color: #f56565;">❌ Отрицательные факторы:</strong><ul style="margin: 0.5rem 0; padding-left: 1.5rem;">';
-                            item.negative_factors.forEach(factor => {
-                                html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                            negative.forEach(factor => {
+                                if (factor && typeof factor === 'object') {
+                                    const title = factor.name || factor.title || factor.label || '[фактор]';
+                                    const answers = Array.isArray(factor.answers) ? factor.answers.filter(Boolean).join(', ') : '';
+                                    html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${title}${answers ? ': ' + answers : ''}</li>`;
+                                } else {
+                                    html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                                }
                             });
                             html += '</ul></div>';
                         }
                         
                         // Нейтральные факторы
-                        if (item.neutral_factors && item.neutral_factors.length > 0) {
+                        if (neutral.length > 0) {
                             html += '<div><strong style="color: #a0aec0;">⚪ Нейтральные факторы:</strong><ul style="margin: 0.5rem 0; padding-left: 1.5rem;">';
-                            item.neutral_factors.forEach(factor => {
-                                html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                            neutral.forEach(factor => {
+                                if (factor && typeof factor === 'object') {
+                                    const title = factor.name || factor.title || factor.label || '[фактор]';
+                                    const answers = Array.isArray(factor.answers) ? factor.answers.filter(Boolean).join(', ') : '';
+                                    html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${title}${answers ? ': ' + answers : ''}</li>`;
+                                } else {
+                                    html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                                }
                             });
                             html += '</ul></div>';
                         }
@@ -793,6 +871,125 @@
 
             } catch (error) {
                 console.error('Error loading user details:', error);
+                // Фолбэк при ошибке: пробуем альтернативные эндпоинты для анализов
+                if (type === 'analyses') {
+                    try {
+                        let altItems = [];
+                        if (telegramId) {
+                            const altResp = await fetch(`${API_URL}/analysis_results?telegram_user_id=${encodeURIComponent(telegramId)}`);
+                            const altData = await altResp.json();
+                            if (!altData.error) {
+                                altItems = altData.data || altData.rows || [];
+                            }
+                        }
+                        if (!altItems || altItems.length === 0) {
+                            const alt2Resp = await fetch(`${API_URL}/analyses?user_id=${userId}`);
+                            const alt2Data = await alt2Resp.json();
+                            if (!alt2Data.error) {
+                                altItems = alt2Data.data || alt2Data.rows || [];
+                            }
+                        }
+                        if ((!altItems || altItems.length === 0) && telegramId) {
+                            const alt3Resp = await fetch(`${API_URL}/analyses?telegram_user_id=${encodeURIComponent(telegramId)}`);
+                            const alt3Data = await alt3Resp.json();
+                            if (!alt3Data.error) {
+                                altItems = alt3Data.data || alt3Data.rows || [];
+                            }
+                        }
+
+                        if (altItems && altItems.length > 0) {
+                            // Рендерим как обычно, переиспользуя уже написанную логику
+                            let html = '<div style="max-height: 60vh; overflow-y: auto;">';
+                            altItems.forEach(item => {
+                                const date = new Date(item.created_at).toLocaleString('ru-RU', {
+                                    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+                                });
+
+                                const strategyName = item.strategy_name || (item.strategy && (item.strategy.name || item.strategy)) || (item.results && (item.results.strategy_name || item.results.strategy)) || 'Неизвестная стратегия';
+                                const recommendation = item.recommendation || (item.results && item.results.recommendation) || 'Нет рекомендации';
+
+                                let recColor = '#a0aec0';
+                                if (recommendation.includes('ОТКРЫВАТЬ') && !recommendation.includes('НЕ')) recColor = '#48bb78';
+                                else if (recommendation.includes('НЕ ОТКРЫВАТЬ')) recColor = '#f56565';
+
+                                const toArray = (val) => {
+                                    if (Array.isArray(val)) return val;
+                                    if (typeof val === 'string') {
+                                        const trimmed = val.trim();
+                                        if (!trimmed) return [];
+                                        try { const parsed = JSON.parse(trimmed); if (Array.isArray(parsed)) return parsed; } catch (_) {}
+                                        return trimmed.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+                                    }
+                                    return [];
+                                };
+                                const positive = toArray(item.positive_factors ?? (item.results && (item.results.positive_factors ?? item.results.positive)) ?? []);
+                                const negative = toArray(item.negative_factors ?? (item.results && (item.results.negative_factors ?? item.results.negative)) ?? []);
+                                const neutral = toArray(item.neutral_factors ?? (item.results && (item.results.neutral_factors ?? item.results.neutral)) ?? []);
+
+                                html += `
+                                    <div style="background: #0f1419; padding: 1.5rem; border-radius: 8px; margin-bottom: 1rem; border: 1px solid #2d3748;">
+                                        <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 1rem;">
+                                            <h4 style="color: #4fd1c7; margin: 0;">📈 ${strategyName}</h4>
+                                            <span style="color: #a0aec0; font-size: 0.85rem;">${date}</span>
+                                        </div>
+                                        <div style="background: #1a1f2e; padding: 1rem; border-radius: 6px; margin-bottom: 1rem;">
+                                            <strong style="color: ${recColor}; font-size: 1.1rem;">${recommendation}</strong>
+                                        </div>
+                                `;
+
+                                if (positive.length > 0) {
+                                    html += '<div style="margin-bottom: 1rem;"><strong style="color: #48bb78;">✅ Положительные факторы:</strong><ul style="margin: 0.5rem 0; padding-left: 1.5rem;">';
+                                    positive.forEach(factor => {
+                                        if (factor && typeof factor === 'object') {
+                                            const title = factor.name || factor.title || factor.label || '[фактор]';
+                                            const answers = Array.isArray(factor.answers) ? factor.answers.filter(Boolean).join(', ') : '';
+                                            html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${title}${answers ? ': ' + answers : ''}</li>`;
+                                        } else {
+                                            html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                                        }
+                                    });
+                                    html += '</ul></div>';
+                                }
+
+                                if (negative.length > 0) {
+                                    html += '<div style="margin-bottom: 1rem;"><strong style="color: #f56565;">❌ Отрицательные факторы:</strong><ul style="margin: 0.5rem 0; padding-left: 1.5rem;">';
+                                    negative.forEach(factor => {
+                                        if (factor && typeof factor === 'object') {
+                                            const title = factor.name || factor.title || factor.label || '[фактор]';
+                                            const answers = Array.isArray(factor.answers) ? factor.answers.filter(Boolean).join(', ') : '';
+                                            html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${title}${answers ? ': ' + answers : ''}</li>`;
+                                        } else {
+                                            html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                                        }
+                                    });
+                                    html += '</ul></div>';
+                                }
+
+                                if (neutral.length > 0) {
+                                    html += '<div><strong style="color: #a0aec0;">⚪ Нейтральные факторы:</strong><ul style="margin: 0.5rem 0; padding-left: 1.5rem;">';
+                                    neutral.forEach(factor => {
+                                        if (factor && typeof factor === 'object') {
+                                            const title = factor.name || factor.title || factor.label || '[фактор]';
+                                            const answers = Array.isArray(factor.answers) ? factor.answers.filter(Boolean).join(', ') : '';
+                                            html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${title}${answers ? ': ' + answers : ''}</li>`;
+                                        } else {
+                                            html += `<li style="color: #ffffff; margin-bottom: 0.25rem;">${factor}</li>`;
+                                        }
+                                    });
+                                    html += '</ul></div>';
+                                }
+
+                                html += '</div>';
+                            });
+                            html += '</div>';
+                            html += `<button class="refresh-btn" onclick="showUsersModal('all')" style="margin-top: 1rem;">← Назад к списку</button>`;
+                            container.innerHTML = html;
+                            return;
+                        }
+                    } catch (e2) {
+                        console.warn('Fallback in catch failed:', e2);
+                    }
+                }
                 container.innerHTML = `<p style="color: #feb2b2; text-align: center; padding: 2rem;">Ошибка загрузки: ${error.message}</p>`;
             }
         }
